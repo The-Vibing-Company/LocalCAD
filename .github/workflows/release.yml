@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: windows-x86_64
+            os: windows-latest
+          - name: macos-universal
+            os: macos-14
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxrandr-dev libxi-dev
+
+      - name: Install Rust toolchain
+        if: runner.os != 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust toolchain (macOS, universal)
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (Linux / Windows)
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked
+
+      - name: Build universal macOS binary
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/release/localcad \
+            target/x86_64-apple-darwin/release/localcad \
+            -output target/localcad-universal
+          lipo -info target/localcad-universal
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/LocalCAD-linux-x86_64/assets
+          cp target/release/localcad dist/LocalCAD-linux-x86_64/
+          cp install-desktop.sh dist/LocalCAD-linux-x86_64/
+          cp localcad.desktop dist/LocalCAD-linux-x86_64/
+          cp assets/localcad.svg dist/LocalCAD-linux-x86_64/assets/
+          chmod +x dist/LocalCAD-linux-x86_64/localcad dist/LocalCAD-linux-x86_64/install-desktop.sh
+          tar -C dist -czf LocalCAD-linux-x86_64.tar.gz LocalCAD-linux-x86_64
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/localcad.exe dist/LocalCAD.exe
+          Compress-Archive -Path dist/LocalCAD.exe -DestinationPath LocalCAD-windows-x86_64.zip -Force
+
+      - name: Package macOS app bundle
+        if: runner.os == 'macOS'
+        run: |
+          APP="LocalCAD.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/localcad-universal "$APP/Contents/MacOS/localcad"
+          cp assets/localcad.svg "$APP/Contents/Resources/localcad.svg"
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>LocalCAD</string>
+            <key>CFBundleDisplayName</key><string>LocalCAD</string>
+            <key>CFBundleIdentifier</key><string>io.localcad.LocalCAD</string>
+            <key>CFBundleExecutable</key><string>localcad</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --deep --sign - "$APP"
+          zip -qry LocalCAD-macos-universal.zip "$APP"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            LocalCAD-*.tar.gz
+            LocalCAD-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum LocalCAD-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
